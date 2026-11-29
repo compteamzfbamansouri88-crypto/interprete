@@ -1,0 +1,746 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#0f1115">
+<title>Interprète FR ⇄ AR-EG</title>
+<style>
+  :root {
+    --bg: #f6f5f2; --surface: #ffffff; --text: #1b1d22; --muted: #6b7280; --line: #e4e2dc;
+    --accent: #0f766e; --accent-ink: #ffffff; --danger: #b91c1c; --danger-ink: #ffffff;
+    --fr: #2563eb; --fr-ink: #ffffff; --ar: #c2410c; --ar-ink: #ffffff;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #0f1115; --surface: #181b21; --text: #eceef2; --muted: #9aa1ad; --line: #2a2e36;
+      --accent: #14b8a6; --accent-ink: #04201d; --danger: #f87171; --danger-ink: #2a0707;
+      --fr: #60a5fa; --fr-ink: #06162e; --ar: #fb923c; --ar-ink: #2b1203;
+    }
+  }
+  :root[data-theme="dark"] {
+    --bg: #0f1115; --surface: #181b21; --text: #eceef2; --muted: #9aa1ad; --line: #2a2e36;
+    --accent: #14b8a6; --accent-ink: #04201d; --danger: #f87171; --danger-ink: #2a0707;
+    --fr: #60a5fa; --fr-ink: #06162e; --ar: #fb923c; --ar-ink: #2b1203;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    background: var(--bg); color: var(--text);
+    font: 16px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans Arabic", "Geeza Pro", Tahoma, sans-serif;
+    display: flex; flex-direction: column; height: 100vh; height: 100dvh; overflow: hidden;
+  }
+  header {
+    text-align: center; font-size: 1.35rem; font-weight: 650;
+    padding: calc(env(safe-area-inset-top) + 14px) 16px 12px; border-bottom: 1px solid var(--line);
+    user-select: none;
+  }
+  .lang { display: inline-block; padding: .15em .6em; border-radius: 999px; color: var(--muted); transition: background .2s, color .2s; }
+  #lFr.on { background: var(--fr); color: var(--fr-ink); }
+  #lAr.on { background: var(--ar); color: var(--ar-ink); }
+  .arrow { color: var(--muted); margin: 0 .25em; }
+  main {
+    flex: 1; overflow-y: auto; padding: 16px; display: flex; flex-direction: column; gap: 12px;
+    -webkit-overflow-scrolling: touch;
+  }
+  #hint { margin: auto; max-width: 30em; text-align: center; color: var(--muted); }
+  .msg {
+    max-width: 88%; background: var(--surface); border: 1px solid var(--line); border-radius: 16px;
+    padding: 10px 14px; overflow-wrap: anywhere;
+  }
+  .msg.fr { align-self: flex-start; border-left: 4px solid var(--fr); }
+  .msg.ar { align-self: flex-end; border-right: 4px solid var(--ar); }
+  .msg .src { color: var(--muted); font-size: .98rem; }
+  .msg .dst { font-size: 1.28rem; font-weight: 620; margin-top: 4px; }
+  .msg .dst.pending { color: var(--muted); font-weight: 400; }
+  .msg .dst.fail { color: var(--danger); font-size: 1rem; }
+  .msg.live { opacity: .75; border-style: dashed; }
+  .msg.note { align-self: center; font-size: .9rem; color: var(--muted); background: transparent; }
+  footer { padding: 12px 16px calc(env(safe-area-inset-bottom) + 12px); border-top: 1px solid var(--line); }
+  #main {
+    display: block; width: 100%; min-height: 76px; border: 0; border-radius: 20px; cursor: pointer;
+    background: var(--accent); color: var(--accent-ink); font: inherit; font-size: 1.3rem; font-weight: 700;
+    -webkit-tap-highlight-color: transparent; touch-action: manipulation;
+  }
+  #main.on { background: var(--danger); color: var(--danger-ink); }
+  #main:focus-visible { outline: 3px solid var(--text); outline-offset: 3px; }
+  #status {
+    margin-top: 10px; text-align: center; color: var(--muted); font-size: .95rem;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-height: 1.45em;
+  }
+  #status.err { color: var(--danger); font-weight: 600; }
+</style>
+</head>
+<body>
+<header aria-label="Langues">
+  <span id="lFr" class="lang" lang="fr">Français</span><span class="arrow">⇄</span><span id="lAr" class="lang" lang="ar" dir="rtl">العربية المصرية</span>
+</header>
+
+<main id="thread" aria-live="polite">
+  <p id="hint">Posez le téléphone entre vous deux, appuyez sur « Débuter la conversation », puis parlez normalement en français ou en arabe égyptien.</p>
+  <div id="live" class="msg live" hidden><div class="src" dir="auto"></div></div>
+</main>
+
+<footer>
+  <button id="main" type="button">Débuter la conversation</button>
+  <div id="status" role="status">Prêt</div>
+</footer>
+
+<audio id="player" preload="auto" playsinline></audio>
+
+<script>
+'use strict';
+
+/* ===================== Configuration ===================== */
+const CFG = {
+  frCode: 'fr-FR',
+  arCodes: ['ar-EG', 'ar-SA', 'ar'],      // repli si ar-EG n'est pas supporté par le moteur
+  tts: { fr: 'fr-FR', ar: 'ar-EG' },
+  pauseFinal: 700,        // phrase complète, résultat final reçu
+  pauseInterim: 1050,     // phrase complète mais résultat encore provisoire
+  pauseIncomplete: 1900,  // se termine par un article / une préposition…
+  maxUtterance: 20000,    // plafond de sécurité d'un tour de parole
+  antiEcho: 650,          // délai après la fin de la synthèse avant de rouvrir le micro
+  ttsStartTimeout: 3000,  // si la voix native ne démarre pas → repli audio
+  preRoll: 2500,          // audio conservé avant le 1er mot (pour la re-vérification)
+  clipMax: 26000,
+  doubt: 0.5,             // en dessous : on vérifie la langue
+  reject: 0.26,           // en dessous (même après re-vérification) : on demande de répéter
+  minConf: 0.42,          // confiance du moteur trop basse : on demande de répéter
+  repeat: { fr: 'Pardon, pouvez-vous répéter ?', ar: 'معلش، ممكن تعيد تاني؟' }
+};
+const LABEL = { fr: 'FR', ar: 'AR' };
+const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+const $ = id => document.getElementById(id);
+const now = () => performance.now();
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const other = l => (l === 'fr' ? 'ar' : 'fr');
+const clean = s => String(s || '').replace(/\s+/g, ' ').trim();
+
+/* ===================== État ===================== */
+const S = {
+  active: false, gen: 0, phase: 'idle', blocked: false,
+  mode: 'parallel',           // 'parallel' = FR et AR écoutés en même temps ; 'single' = une langue à la fois
+  parallelFailed: false, parallelProven: false, pStrikes: 0,
+  predicted: 'fr', misses: 0, arCodeIdx: 0,
+  ears: [], utt: { first: 0, last: 0 },
+  endTimer: 0, maxTimer: 0, resumeTimer: 0,
+  trackOK: false, stream: null, micGranted: false, audioCtx: null, cap: null,
+  translators: {}, detector: null, gtxDownUntil: 0, nativeBroken: {}, wakeLock: null
+};
+
+/* ===================== Analyse de texte (script, lexique, fin de phrase) ===================== */
+const AR_LETTERS = /[ء-يٱ-ۓۺ-ۿ]/g;
+const LAT_LETTERS = /[A-Za-zÀ-ɏ]/g;
+function arabicShare(t) {
+  const a = (t.match(AR_LETTERS) || []).length, l = (t.match(LAT_LETTERS) || []).length;
+  return a + l ? a / (a + l) : 0;
+}
+function normAr(s) {
+  return s.replace(/[ً-ْٰـ]/g, '').replace(/[أإآٱ]/g, 'ا')
+          .replace(/ى/g, 'ي').replace(/ة/g, 'ه').replace(/ؤ/g, 'و').replace(/ئ/g, 'ي');
+}
+function tokens(t, lang) {
+  let s = String(t).toLowerCase().replace(/[.,!?;:«»"“”()\[\]،؟؛…¿¡]/g, ' ');
+  if (lang === 'ar') s = normAr(s);
+  return s.split(/[\s'’\-]+/).filter(Boolean);
+}
+const set = (str, ar) => new Set(str.split(/\s+/).filter(Boolean).map(w => (ar ? normAr(w) : w)));
+
+const FR_INCOMPLETE = set(`le la les l un une des du de d au aux à en et ou mais donc car pour par avec sans dans sur sous
+  chez vers entre contre que qu qui dont quand lorsque comme si ne n je j tu il elle on nous vous ils elles me m te t se s
+  mon ma mes ton ta tes son sa ses notre nos votre vos leur leurs ce cet cette ces quel quelle quels quelles très trop
+  plus moins suis sommes êtes ai as avons avez ont vais vas va allons allez vont veux veut voulons voulez veulent
+  voudrais voudrait peux peut pouvons pouvez peuvent dois doit devons devez faut parce puisque aussi y`);
+const FR_COMMON = new Set([...FR_INCOMPLETE, ...set(`est c'est ça cela oui non bonjour bonsoir salut merci pardon excusez
+  désolé désolée bien bon bonne très beaucoup combien où comment pourquoi quoi quand ici là voilà encore toujours jamais
+  rien tout tous toute toutes fait faire aller être avoir prix euros heure heures aujourd hui demain hier maintenant temps
+  plaît plait pas d accord vrai peu chose choses madame monsieur ami amie famille manger boire eau café thé chambre hôtel
+  voiture taxi rue gauche droite tout droit là-bas moi toi lui eux mon nom appelle m'appelle s'appelle habite viens vient
+  sais sait connais comprends parle parlez français arabe égypte caire aide besoin cher chère grand petit beau belle
+  aime adore travail maison argent jour nuit matin soir semaine an ans fois peut-être vraiment alors ok d'accord avez-vous
+  est-ce qu'est-ce un deux trois quatre cinq dix cent mille nouveau fin début après avant déjà`)]);
+
+const AR_INCOMPLETE = set(`و في فى من على علي عن إلى الى مع بتاع بتاعة بتاعت اللي إللي ان إن أن لو لما عشان علشان بس يعني
+  لكن او أو ولا يا زي حتى قبل بعد عند بين عايز عايزة عاوز عاوزة محتاج محتاجة ممكن كان لأن لان اما أما ف ب ل ال بال وال لل فال
+  كل بدل غير مش انا أنا اني إني انك إنك انه إنه هو هي`, true);
+const AR_COMMON = new Set([...AR_INCOMPLETE, ...set(`انت إنت انتي إنتي انتو انتوا احنا إحنا هما ده دي دا دول ايه إيه ازاي إزاي
+  فين امتى إمتى ليه مين كام لا لأ لاء اه آه ايوه أيوه ايوا شكرا شكراً السلام عليكم سلام كده كدة خالص اوي أوي جدا جداً خلاص
+  مفيش فيه فيها عندي عندك عنده النهارده النهاردة بكرة بكره امبارح دلوقتي حاجة حاجه كويس كويسة تمام صباح الخير مساء
+  حبيبي حبيبتي مرحبا اهلا أهلا اسمي اسمك بيت شقة فلوس جنيه ساعة يوم ناس كتير شوية حلو حلوة اكل أكل مية ميه شاي قهوة
+  عربية شارع هنا هناك كمان برضه برضو طب طيب ماشي معلش لسه أبدا ابدا اتفضل اتفضلي ربنا الحمد لله والله ان شاء الله
+  عامل عاملة ازيك إزيك ازيكم بقى بقي اروح أروح روح تعالى تعال هات خد اعمل أعمل بحب عارف عارفة فاهم فاهمة مصر القاهرة
+  فرنسا فرنساوي عربي واحد اتنين تلاتة اربعة خمسة عشرة مية الف ألف كبير صغير جديد قديم اول أول اخر آخر بعدين دايما`, true)]);
+const AR_PREFIX = /^(وال|بال|فال|كال|لل|ال|و|ف|ب|ل)(?=..)/;
+
+function lexShare(text, lang) {
+  const toks = tokens(text, lang); if (!toks.length) return 0;
+  const dict = lang === 'ar' ? AR_COMMON : FR_COMMON;
+  let hit = 0;
+  for (const w of toks) if (dict.has(w) || (lang === 'ar' && dict.has(w.replace(AR_PREFIX, '')))) hit++;
+  return hit / toks.length;
+}
+function endsIncomplete(text, lang) {
+  const toks = tokens(text, lang); const last = toks[toks.length - 1];
+  if (!last) return false;
+  if (lang === 'ar') return AR_INCOMPLETE.has(last) || /^(وال|بال|فال|لل)$/.test(last);
+  return FR_INCOMPLETE.has(last) || /[,'’]$/.test(text.trim());
+}
+
+/* Score de plausibilité : « ce texte est-il vraiment de la langue L ? » (0..1) */
+function scoreSync(c) {
+  const ar = arabicShare(c.text);
+  const script = c.lang === 'ar' ? ar : 1 - ar;
+  const lex = lexShare(c.text, c.lang);
+  const conf = c.conf == null ? 0.6 : c.conf;
+  const len = Math.min(tokens(c.text, c.lang).length, 6) / 6;
+  return (0.45 * conf + 0.4 * lex + 0.15 * len) * (0.2 + 0.8 * script);
+}
+async function detectShare(text, lang) {
+  const d = S.detector; if (!d) return null;
+  try {
+    const res = await Promise.race([d.detect(text), sleep(800).then(() => null)]);
+    if (!res) return null;
+    return Math.min(1, res.filter(x => lang === 'ar' ? /^(ar|arz)/.test(x.detectedLanguage) : /^fr/.test(x.detectedLanguage))
+                          .reduce((a, x) => a + x.confidence, 0));
+  } catch { return null; }
+}
+async function scoreAsync(c) {
+  const base = scoreSync(c), d = await detectShare(c.text, c.lang);
+  return d == null ? base : 0.75 * base + 0.25 * d;
+}
+/* Transforme les sorties brutes des moteurs en candidats {lang, text, conf} (avec bascule par script). */
+function candidates(list) {
+  const out = [];
+  for (const c of list) {
+    const text = clean(c.text); if (!text) continue;
+    const ar = arabicShare(text); let lang = c.lang;
+    if (c.lang === 'ar' && ar < 0.3 && lexShare(text, 'fr') >= 0.2) lang = 'fr';   // le moteur arabe a écrit du français en latin
+    else if (c.lang === 'fr' && ar > 0.7) lang = 'ar';
+    out.push({ lang, text, conf: lang === c.lang ? c.conf : null, heard: c.lang });
+  }
+  return out;
+}
+const earOutputs = () => S.ears.map(e => ({ lang: e.lang, text: e.text, conf: e.conf }));
+function quickGuess() {
+  let best = null;
+  for (const c of candidates(earOutputs())) { c.score = scoreSync(c); if (!best || c.score > best.score) best = c; }
+  return best;
+}
+async function pickBest(cands) {
+  let best = null;
+  for (const c of cands) { c.score = await scoreAsync(c); if (!best || c.score > best.score) best = c; }
+  return best && best.score > 0 ? best : null;
+}
+
+/* ===================== Reconnaissance vocale : une « oreille » par langue ===================== */
+function supportsTrackInput() {
+  if (!SR) return false;
+  const p = SR.prototype || {};
+  return typeof SR.available === 'function' || typeof SR.availableOnDevice === 'function' || 'processLocally' in p;
+}
+class Ear {
+  constructor(lang) {
+    this.lang = lang; this.rec = null; this.want = false; this.hooks = null; this.track = null;
+    this.parts = []; this.confs = []; this.live = ''; this.liveConfs = []; this.liveFinal = true;
+    this.sawSpeech = false; this.sessSaw = false; this.got = false; this.t0 = 0; this.fast = 0; this.lastError = null;
+  }
+  get text() { return clean([...this.parts, this.live].join(' ')); }
+  get conf() { const c = [...this.confs, ...this.liveConfs]; return c.length ? c.reduce((a, b) => a + b, 0) / c.length : null; }
+  commit() {
+    if (this.live) { this.parts.push(this.live); this.confs.push(...this.liveConfs); }
+    this.live = ''; this.liveConfs = []; this.liveFinal = true;
+  }
+  releaseTrack() { if (this.track) { try { this.track.stop(); } catch {} this.track = null; } }
+  start(hooks, track) {
+    this.want = true; this.hooks = hooks;
+    let rec;
+    try { rec = new SR(); } catch { this.releaseTrack(); hooks.onError(this, 'start-failed'); return; }
+    rec.lang = this.lang === 'ar' ? CFG.arCodes[S.arCodeIdx] : CFG.frCode;
+    rec.continuous = true; rec.interimResults = true; rec.maxAlternatives = 1;
+    this.rec = rec; this.t0 = now(); this.got = false; this.sessSaw = false; this.lastError = null;
+    this.track = track || null;
+    rec.onspeechstart = () => { this.sawSpeech = this.sessSaw = true; };
+    rec.onresult = e => {
+      if (this.rec !== rec) return;
+      const finals = [], confs = []; let interim = '';
+      for (let i = 0; i < e.results.length; i++) {
+        const r = e.results[i], a = r && r[0]; if (!a) continue;
+        const t = clean(a.transcript); if (!t) continue;
+        if (r.isFinal) {
+          const prev = finals[finals.length - 1];   // Android répète parfois les résultats de façon cumulative
+          if (prev && t.toLowerCase().startsWith(prev.toLowerCase())) finals[finals.length - 1] = t; else finals.push(t);
+          if (a.confidence > 0) confs.push(a.confidence);
+        } else interim += ' ' + t;
+      }
+      this.live = clean(finals.join(' ') + ' ' + interim); this.liveConfs = confs; this.liveFinal = !interim.trim();
+      if (this.live) { this.got = true; this.fast = 0; hooks.onResult(this); }
+    };
+    rec.onerror = e => { if (this.rec === rec) { this.lastError = e.error || 'unknown'; hooks.onError(this, this.lastError); } };
+    rec.onend = () => { if (this.rec !== rec) return; this.rec = null; this.commit(); this.releaseTrack(); hooks.onEnd(this); };
+    try { track ? rec.start(track) : rec.start(); }
+    catch { this.rec = null; this.releaseTrack(); this.lastError = 'start-failed'; hooks.onError(this, 'start-failed'); }
+  }
+  stop() {   // coupe immédiatement, sans rappel
+    this.want = false; const r = this.rec; this.rec = null;
+    if (r) { r.onresult = r.onerror = r.onend = r.onspeechstart = null; try { r.abort(); } catch {} }
+    this.commit(); this.releaseTrack();
+  }
+}
+function micTrack() {
+  if (!S.trackOK || !S.stream) return null;
+  const t = S.stream.getAudioTracks()[0];
+  if (!t || t.readyState !== 'live') return null;
+  t.enabled = true; return t.clone();
+}
+function setMic(on) {
+  if (S.stream) S.stream.getAudioTracks().forEach(t => { t.enabled = on; });
+  if (S.cap) { S.cap.on = on; if (on) S.cap.chunks = []; }
+}
+function stopEars() { S.ears.forEach(e => e.stop()); }
+
+const hooks = {
+  onResult(ear) {
+    if (S.phase !== 'listening' || !S.ears.includes(ear)) return;
+    const t = now(); S.misses = 0;
+    if (!S.utt.first) { S.utt.first = t; S.maxTimer = setTimeout(finalize, CFG.maxUtterance); }
+    S.utt.last = t;
+    if (S.mode === 'parallel' && S.ears.length > 1 && S.ears.every(e => e.text)) S.parallelProven = true;
+    const g = quickGuess(); renderLive(g); scheduleEnd(g);
+  },
+  onError(ear, code) {
+    if (!S.active || !S.ears.includes(ear)) return;
+    const parallelProbe = S.mode === 'parallel' && !S.parallelProven;
+    switch (code) {
+      case 'no-speech': return;
+      case 'not-allowed': case 'service-not-allowed':
+        if (parallelProbe && S.micGranted) return switchToSingle(code);
+        return fatal('Micro bloqué : autorisez le micro pour ce site (icône à gauche de l’adresse), puis relancez.');
+      case 'aborted': case 'audio-capture': case 'start-failed': case 'busy':
+        if (parallelProbe) return switchToSingle(code);
+        if (code === 'audio-capture') setStatus('Micro indisponible (utilisé par une autre application ?)', 'err');
+        if (code === 'start-failed') scheduleRestart(ear);
+        return;
+      case 'network':
+        setStatus('Réseau indisponible pour la reconnaissance vocale — nouvel essai…', 'err'); return;
+      case 'language-not-supported':
+        if (ear.lang === 'ar' && S.arCodeIdx < CFG.arCodes.length - 1) { S.arCodeIdx++; return; }
+        setStatus('Langue non prise en charge par la reconnaissance vocale de cet appareil.', 'err'); return;
+      default: return;
+    }
+  },
+  onEnd(ear) {
+    if (!S.active || S.phase !== 'listening' || !S.ears.includes(ear) || !ear.want) return;
+    const dur = now() - ear.t0;
+    if (S.mode === 'parallel' && !S.parallelProven && dur < 1500 && !ear.got && ear.lastError !== 'no-speech') {
+      if (++S.pStrikes >= 3) return switchToSingle('fast-end');
+    }
+    // Une seule langue écoutée : si quelqu'un a parlé sans rien produire, c'est sans doute l'autre langue.
+    if (S.mode === 'single' && ear.sessSaw && !ear.got && !S.utt.first && ++S.misses >= 2) {
+      S.misses = 0; S.predicted = other(S.predicted); return listen();
+    }
+    scheduleRestart(ear);
+  }
+};
+function scheduleRestart(ear) {
+  const dur = now() - ear.t0;
+  ear.fast = dur < 1000 ? ear.fast + 1 : 0;
+  const delay = ear.lastError === 'network' ? 2500 : Math.min(4000, 120 * 2 ** ear.fast);
+  setTimeout(() => {
+    if (S.active && S.phase === 'listening' && S.ears.includes(ear) && ear.want && !ear.rec) ear.start(hooks, micTrack());
+  }, delay);
+}
+function switchToSingle(reason) {
+  if (S.mode === 'single') return;
+  console.info('[interprète] écoute parallèle impossible (' + reason + ') → une langue à la fois');
+  S.mode = 'single'; S.parallelFailed = true; stopEars();
+  setTimeout(() => { if (S.active && S.phase === 'listening') listen(); }, 350);
+}
+
+/* ===================== Capture audio (re-vérification de la langue sans faire répéter) ===================== */
+function setupCapture() {
+  try {
+    const ctx = S.audioCtx; if (!ctx || !S.stream || !ctx.createScriptProcessor) return;
+    const src = ctx.createMediaStreamSource(S.stream), node = ctx.createScriptProcessor(4096, 1, 1), mute = ctx.createGain();
+    mute.gain.value = 0;
+    const cap = { on: false, chunks: [], src, node, mute };
+    node.onaudioprocess = e => {
+      if (!cap.on) return;
+      const t = now(); cap.chunks.push({ t, d: new Float32Array(e.inputBuffer.getChannelData(0)) });
+      while (cap.chunks.length && cap.chunks[0].t < t - CFG.clipMax) cap.chunks.shift();
+    };
+    src.connect(node); node.connect(mute); mute.connect(ctx.destination);
+    S.cap = cap;
+  } catch (e) { S.cap = null; }
+}
+function grabClip() {
+  const c = S.cap; if (!c || !c.chunks.length || !S.utt.first || !S.audioCtx) return null;
+  const parts = c.chunks.filter(x => x.t >= S.utt.first - CFG.preRoll).map(x => x.d);
+  const len = parts.reduce((a, p) => a + p.length, 0);
+  if (len < S.audioCtx.sampleRate * 0.4) return null;
+  const out = new Float32Array(len); let o = 0;
+  for (const p of parts) { out.set(p, o); o += p.length; }
+  return out;
+}
+/* Rejoue l'énoncé enregistré dans un moteur de l'autre langue (nécessite start(MediaStreamTrack)). */
+function recognizeClip(clip, lang) {
+  return new Promise(resolve => {
+    const ctx = S.audioCtx; if (!ctx || !clip || !SR) return resolve(null);
+    let done = false, guard = 0, src = null;
+    const ear = new Ear(lang);
+    const finish = () => {
+      if (done) return; done = true; clearTimeout(guard);
+      try { src && src.stop(); } catch {}
+      ear.stop(); resolve({ lang, text: ear.text, conf: ear.conf });
+    };
+    try {
+      const buf = ctx.createBuffer(1, clip.length + Math.round(ctx.sampleRate * 0.5), ctx.sampleRate);
+      buf.getChannelData(0).set(clip);
+      const dest = ctx.createMediaStreamDestination();
+      src = ctx.createBufferSource(); src.buffer = buf; src.connect(dest);
+      guard = setTimeout(finish, buf.duration * 1000 + 5000);
+      ear.start({ onResult() {}, onError(_, code) { if (code !== 'no-speech') finish(); }, onEnd: finish },
+                dest.stream.getAudioTracks()[0]);
+      src.onended = () => setTimeout(() => { try { ear.rec && ear.rec.stop(); } catch {} setTimeout(finish, 1500); }, 500);
+      src.start();
+    } catch { finish(); }
+  });
+}
+
+/* ===================== Boucle de conversation ===================== */
+function listen() {
+  if (!S.active || S.blocked) return;
+  clearTimers(); stopEars();
+  S.phase = 'listening'; S.utt = { first: 0, last: 0 };
+  setMic(true);
+  const langs = S.mode === 'parallel' ? ['fr', 'ar'] : [S.predicted];
+  S.ears = langs.map(l => new Ear(l));
+  S.ears.forEach(e => e.start(hooks, micTrack()));
+  if (S.phase === 'listening') { setStatus('Écoute...'); highlight(null); renderLive(null); }
+}
+function scheduleEnd(g) {
+  clearTimeout(S.endTimer);
+  if (!g) return;
+  const elapsed = now() - S.utt.first;
+  if (elapsed >= CFG.maxUtterance) return void finalize();
+  const pending = S.ears.some(e => e.rec && e.live && !e.liveFinal);
+  let d = endsIncomplete(g.text, g.lang) ? CFG.pauseIncomplete : pending ? CFG.pauseInterim : CFG.pauseFinal;
+  S.endTimer = setTimeout(finalize, Math.max(0, Math.min(d, CFG.maxUtterance - elapsed)));
+}
+function clearTimers() { clearTimeout(S.endTimer); clearTimeout(S.maxTimer); clearTimeout(S.resumeTimer); }
+
+async function finalize() {
+  if (!S.active || S.phase !== 'listening') return;
+  const gen = S.gen, single = S.mode === 'single', predicted = S.predicted;
+  S.phase = 'processing'; clearTimers();
+  stopEars();                                     // micro coupé pendant traduction + lecture (anti-écho)
+  const clip = single && S.trackOK ? grabClip() : null;
+  setMic(false); renderLive(null);
+  const cands = candidates(earOutputs());
+  setStatus('Analyse...');
+  let best = await pickBest(cands);
+  if (gen !== S.gen) return;
+
+  // Une seule langue écoutée et résultat douteux : on rejoue l'audio dans l'autre langue et on compare.
+  if (single && clip && (!best || best.score < CFG.doubt || (best.conf != null && best.conf < 0.6))) {
+    setStatus('Vérification de la langue...');
+    const alt = await recognizeClip(clip, other(predicted));
+    if (gen !== S.gen) return;
+    if (alt && alt.text) best = await pickBest([...cands, ...candidates([alt])]);
+    if (gen !== S.gen) return;
+  }
+  if (!best) return resume(gen);
+
+  if (single && best.lang === predicted &&
+      (best.score < CFG.reject || (best.conf != null && best.conf < CFG.minConf))) {
+    // Probablement l'autre langue : on bascule et on demande poliment de répéter, dans cette langue.
+    S.predicted = other(predicted); addNote('Langue incertaine — merci de répéter');
+    highlight(S.predicted); setStatus(`Lecture (${LABEL[S.predicted]})...`); S.phase = 'speaking';
+    try { await speak(CFG.repeat[S.predicted], S.predicted, gen); } catch {}
+    return resume(gen);
+  }
+
+  const src = best.lang, dst = other(src);
+  if (single) S.predicted = dst;                 // simple prédiction (l'autre personne répond souvent), jamais imposée
+  highlight(src);
+  const item = addMessage(src, best.text);
+  setStatus('Traduction...');
+  let out;
+  try { out = await translate(best.text, src, dst); }
+  catch {
+    if (gen !== S.gen) return;
+    item.fail('Traduction impossible (connexion Internet ?)');
+    setStatus('Traduction impossible : vérifiez la connexion Internet.', 'err');
+    return resume(gen, 1800);
+  }
+  if (gen !== S.gen) return;
+  item.done(out, dst);
+  S.phase = 'speaking'; highlight(dst); setStatus(`Lecture (${LABEL[dst]})...`);
+  try { await speak(out, dst, gen); }
+  catch (e) {
+    if (gen !== S.gen) return;
+    setStatus(e && e.message ? e.message : 'Audio bloqué', 'err');
+    return resume(gen, 2200);
+  }
+  if (gen !== S.gen) return;
+  resume(gen);
+}
+function resume(gen, extra = 0) {
+  if (gen !== S.gen || !S.active) return;
+  S.phase = 'cooldown';
+  clearTimeout(S.resumeTimer);
+  S.resumeTimer = setTimeout(() => { if (S.active && gen === S.gen) listen(); }, CFG.antiEcho + extra);
+}
+
+/* ===================== Traduction ===================== */
+function fetchJSON(url, ms) {
+  const ctl = 'AbortController' in window ? new AbortController() : null;
+  const t = setTimeout(() => ctl && ctl.abort(), ms);
+  return fetch(url, ctl ? { signal: ctl.signal } : {}).then(r => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
+    .finally(() => clearTimeout(t));
+}
+async function translate(text, from, to) {
+  const q = encodeURIComponent(text);
+  if (Date.now() > S.gtxDownUntil) {
+    try {
+      const j = await fetchJSON(`https://translate.googleapis.com/translate_a/single?client=gtx&sl=${from}&tl=${to}&dt=t&q=${q}`, 5000);
+      const out = clean((j && j[0] || []).map(x => x && x[0]).join(''));
+      if (out) return out;
+    } catch { S.gtxDownUntil = Date.now() + 60000; }
+  }
+  const tr = S.translators[from + '>' + to];        // traducteur intégré au navigateur (Chrome), hors-ligne
+  if (tr) { try { const out = clean(await tr.translate(text)); if (out) return out; } catch {} }
+  const j = await fetchJSON(`https://api.mymemory.translated.net/get?q=${q}&langpair=${from}|${to}`, 6000);
+  const out = clean(j && j.responseStatus == 200 && j.responseData && j.responseData.translatedText);
+  if (!out) throw new Error('translate');
+  return out;
+}
+function prepareBuiltins() {   // appelé pendant le clic (activation utilisateur requise pour un téléchargement de modèle)
+  try {
+    if ('Translator' in self) for (const [s, t] of [['fr', 'ar'], ['ar', 'fr']]) {
+      const k = s + '>' + t;
+      if (!S.translators[k]) self.Translator.create({ sourceLanguage: s, targetLanguage: t }).then(x => { S.translators[k] = x; }).catch(() => {});
+    }
+  } catch {}
+  try {
+    if ('LanguageDetector' in self && !S.detector)
+      self.LanguageDetector.create({ expectedInputLanguages: ['fr', 'ar'] }).then(d => { S.detector = d; }).catch(() => {});
+  } catch {}
+}
+
+/* ===================== Synthèse vocale (native → repli audio) ===================== */
+function splitText(text, max = 180) {
+  const sentences = String(text).match(/[^.!?؟…\n]+[.!?؟…]*\s*/g) || [String(text)];
+  const out = []; let cur = '';
+  const push = s => { s = clean(s); if (s) out.push(s); };
+  for (let s of sentences) {
+    while (s.length > max) {                       // phrase trop longue : coupure aux espaces/virgules
+      let cut = Math.max(s.lastIndexOf('،', max), s.lastIndexOf(',', max), s.lastIndexOf(' ', max));
+      if (cut < max / 3) cut = max;
+      push(cur); cur = ''; push(s.slice(0, cut)); s = s.slice(cut);
+    }
+    if ((cur + s).length > max) { push(cur); cur = s; } else cur += s;
+  }
+  push(cur);
+  return out;
+}
+function voicesReady() {
+  return new Promise(res => {
+    const v = speechSynthesis.getVoices(); if (v.length) return res(v);
+    const t = setTimeout(() => res(speechSynthesis.getVoices()), 1200);
+    speechSynthesis.addEventListener('voiceschanged', () => { clearTimeout(t); res(speechSynthesis.getVoices()); }, { once: true });
+  });
+}
+async function pickVoice(lang) {
+  if (!('speechSynthesis' in window)) return null;
+  const vs = await voicesReady();
+  const norm = v => String(v.lang || '').toLowerCase().replace('_', '-');
+  const want = CFG.tts[lang].toLowerCase();
+  const exact = vs.filter(v => norm(v) === want), any = vs.filter(v => norm(v).split('-')[0] === lang);
+  const list = exact.length ? exact : any;
+  return list.find(v => /google|natural|premium|enhanced|neural/i.test(v.name)) || list[0] || null;
+}
+function speakNative(text, lang, voice, gen) {
+  return new Promise((resolve, reject) => {
+    if (gen !== S.gen) return resolve();
+    let started = false, done = false, t1 = 0, t2 = 0, keep = 0;
+    const end = err => {
+      if (done) return; done = true; clearTimeout(t1); clearTimeout(t2); clearInterval(keep);
+      err ? reject(err) : resolve();
+    };
+    const u = new SpeechSynthesisUtterance(text);
+    u.voice = voice; u.lang = voice.lang || CFG.tts[lang]; u.rate = 1; u.pitch = 1; u.volume = 1;
+    u.onstart = () => { started = true; };
+    u.onend = () => end();
+    u.onerror = e => end(e.error === 'interrupted' || e.error === 'canceled' ? null : new Error('tts:' + e.error));
+    t1 = setTimeout(() => { if (!started) { try { speechSynthesis.cancel(); } catch {} end(new Error('tts:nostart')); } }, CFG.ttsStartTimeout);
+    t2 = setTimeout(() => { try { speechSynthesis.cancel(); } catch {} end(); }, 6000 + text.length * 130);
+    keep = setInterval(() => { if (speechSynthesis.paused) speechSynthesis.resume(); }, 4000);
+    try { speechSynthesis.cancel(); speechSynthesis.speak(u); } catch (e) { end(e); }
+  });
+}
+function playUrl(url, gen) {
+  return new Promise((resolve, reject) => {
+    const a = $('player'); let done = false, t = 0;
+    const fin = err => { if (done) return; done = true; clearTimeout(t); a.onended = a.onerror = null; err ? reject(err) : resolve(); };
+    if (gen !== S.gen) return fin();
+    t = setTimeout(() => { try { a.pause(); } catch {} fin(new Error('timeout')); }, 25000);
+    a.onended = () => fin();
+    a.onerror = () => fin(new Error('audio-error'));
+    a.src = url;
+    try { const p = a.play(); if (p && p.catch) p.catch(fin); } catch (e) { fin(e); }
+  });
+}
+async function speakAudio(text, lang, gen) {
+  const q = encodeURIComponent(text);
+  const urls = [
+    `https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&tl=${lang}&q=${q}`,
+    `https://translate.googleapis.com/translate_tts?ie=UTF-8&client=gtx&tl=${lang}&q=${q}`
+  ];
+  let last = null;
+  for (const url of urls) {
+    try { await playUrl(url, gen); return; }
+    catch (e) { last = e; if (e && e.name === 'NotAllowedError') break; if (gen !== S.gen) return; }
+  }
+  throw new Error(last && last.name === 'NotAllowedError'
+    ? 'Audio bloqué par le navigateur : arrêtez puis relancez la conversation.'
+    : `Lecture impossible : pas de voix ${LABEL[lang]} sur l’appareil et repli audio indisponible.`);
+}
+async function speak(text, lang, gen) {
+  const voice = S.nativeBroken[lang] ? null : await pickVoice(lang);
+  for (const chunk of splitText(text)) {
+    if (gen !== S.gen) return;
+    if (voice && !S.nativeBroken[lang]) {
+      try { await speakNative(chunk, lang, voice, gen); continue; }
+      catch (e) { console.warn('[interprète] voix native indisponible → repli audio', e); S.nativeBroken[lang] = true; }
+    }
+    await speakAudio(chunk, lang, gen);
+  }
+}
+
+/* ===================== Déblocage audio, écran allumé ===================== */
+function silentWavURL() {
+  const n = 800, buf = new Uint8Array(44 + n), dv = new DataView(buf.buffer);
+  const str = (o, s) => { for (let i = 0; i < s.length; i++) buf[o + i] = s.charCodeAt(i); };
+  str(0, 'RIFF'); dv.setUint32(4, 36 + n, true); str(8, 'WAVEfmt '); dv.setUint32(16, 16, true);
+  dv.setUint16(20, 1, true); dv.setUint16(22, 1, true); dv.setUint32(24, 8000, true); dv.setUint32(28, 8000, true);
+  dv.setUint16(32, 1, true); dv.setUint16(34, 8, true); str(36, 'data'); dv.setUint32(40, n, true);
+  buf.fill(128, 44);
+  let bin = ''; buf.forEach(b => { bin += String.fromCharCode(b); });
+  return 'data:audio/wav;base64,' + btoa(bin);
+}
+function unlockAudio() {
+  try {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (AC) {
+      S.audioCtx = S.audioCtx || new AC();
+      const ctx = S.audioCtx; if (ctx.state === 'suspended') ctx.resume().catch(() => {});
+      const b = ctx.createBuffer(1, 1, 22050), s = ctx.createBufferSource();
+      s.buffer = b; s.connect(ctx.destination); s.start(0);
+    }
+  } catch {}
+  try { const a = $('player'); a.muted = false; a.src = silentWavURL(); const p = a.play(); if (p && p.catch) p.catch(() => {}); } catch {}
+  try { if ('speechSynthesis' in window) { const u = new SpeechSynthesisUtterance(' '); u.volume = 0; speechSynthesis.speak(u); } } catch {}
+}
+async function keepAwake(on) {
+  try {
+    if (on && 'wakeLock' in navigator && !S.wakeLock && document.visibilityState === 'visible') {
+      S.wakeLock = await navigator.wakeLock.request('screen');
+      S.wakeLock.addEventListener('release', () => { S.wakeLock = null; });
+    } else if (!on && S.wakeLock) { const w = S.wakeLock; S.wakeLock = null; await w.release(); }
+  } catch {}
+}
+
+/* ===================== Démarrage / arrêt ===================== */
+function fatal(msg) {
+  S.blocked = true; S.phase = 'blocked'; clearTimers(); stopEars(); setMic(false);
+  highlight(null); renderLive(null); setStatus(msg, 'err');
+}
+function startConversation() {
+  // 1) l'interface passe immédiatement en mode actif ; 2) l'audio est débloqué dans le geste ; 3) le reste suit.
+  S.active = true; S.gen++; S.blocked = false; S.phase = 'starting'; S.nativeBroken = {}; S.pStrikes = 0;
+  setButton(); setStatus('Démarrage...');
+  unlockAudio(); prepareBuiltins(); keepAwake(true);
+  boot(S.gen).catch(err => { console.error(err); if (S.active) setStatus('Erreur : ' + (err && err.message || err), 'err'); });
+}
+async function boot(gen) {
+  if (!SR) return fatal('Reconnaissance vocale indisponible ici : utilisez Chrome, Edge ou Safari récent.');
+  if (!window.isSecureContext) setStatus('Page non sécurisée : ouvrez-la en https:// (ou localhost) pour le micro.', 'err');
+  S.trackOK = supportsTrackInput();
+  if (S.trackOK && !S.stream && navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+      if (gen !== S.gen || !S.active) { stream.getTracks().forEach(t => t.stop()); return; }
+      S.stream = stream; S.micGranted = true; setupCapture();
+    } catch (e) {
+      if (gen !== S.gen) return;
+      if (e && (e.name === 'NotAllowedError' || e.name === 'SecurityError'))
+        return fatal('Micro bloqué : autorisez le micro pour ce site (icône à gauche de l’adresse), puis relancez.');
+      if (e && e.name === 'NotFoundError') return fatal('Aucun micro détecté sur cet appareil.');
+      S.trackOK = false;                            // autre souci : on laisse la reconnaissance gérer le micro elle-même
+    }
+  }
+  if (gen !== S.gen || !S.active) return;
+  S.mode = S.parallelFailed ? 'single' : 'parallel';
+  listen();
+}
+function stopConversation() {
+  S.active = false; S.gen++; S.phase = 'idle'; S.blocked = false;
+  clearTimers(); stopEars(); S.ears = [];
+  try { speechSynthesis.cancel(); } catch {}
+  try { const a = $('player'); a.pause(); a.removeAttribute('src'); a.load(); } catch {}
+  if (S.cap) { S.cap.on = false; try { S.cap.src.disconnect(); S.cap.node.disconnect(); S.cap.mute.disconnect(); } catch {} S.cap = null; }
+  if (S.stream) { S.stream.getTracks().forEach(t => t.stop()); S.stream = null; }
+  keepAwake(false); renderLive(null); highlight(null); setButton(); setStatus('Conversation arrêtée.');
+}
+
+/* ===================== Interface ===================== */
+function setStatus(msg, kind) { const el = $('status'); el.textContent = msg; el.className = kind === 'err' ? 'err' : ''; el.title = msg; }
+function setButton() {
+  const b = $('main');
+  b.textContent = S.active ? 'Arrêter la conversation' : 'Débuter la conversation';
+  b.classList.toggle('on', S.active); b.setAttribute('aria-pressed', String(S.active));
+}
+function highlight(lang) { $('lFr').classList.toggle('on', lang === 'fr'); $('lAr').classList.toggle('on', lang === 'ar'); }
+function scrollDown() { const t = $('thread'); t.scrollTop = t.scrollHeight; }
+function renderLive(g) {
+  const el = $('live');
+  if (!g || !g.text) { el.hidden = true; return; }
+  el.className = 'msg live ' + g.lang; el.hidden = false;
+  el.firstElementChild.textContent = g.text; highlight(g.lang); scrollDown();
+}
+function prune() {
+  const t = $('thread'), h = $('hint'); if (h) h.remove();
+  const msgs = t.querySelectorAll('.msg:not(.live)');
+  for (let i = 0; i < msgs.length - 80; i++) msgs[i].remove();
+}
+function addNote(text) {
+  prune();
+  const n = document.createElement('div'); n.className = 'msg note'; n.textContent = text;
+  $('thread').insertBefore(n, $('live')); scrollDown();
+}
+function addMessage(lang, text) {
+  prune();
+  const box = document.createElement('div'), src = document.createElement('div'), dst = document.createElement('div');
+  box.className = 'msg ' + lang;
+  src.className = 'src'; src.lang = lang; src.dir = 'auto'; src.textContent = text;
+  dst.className = 'dst pending'; dst.dir = 'auto'; dst.textContent = '…';
+  box.append(src, dst); $('thread').insertBefore(box, $('live')); scrollDown();
+  return {
+    done(out, l) { dst.className = 'dst'; dst.lang = l; dst.textContent = out; scrollDown(); },
+    fail(msg) { dst.className = 'dst fail'; dst.textContent = msg; scrollDown(); }
+  };
+}
+
+$('main').addEventListener('click', () => (S.active ? stopConversation() : startConversation()));
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState !== 'visible' || !S.active) return;
+  keepAwake(true);
+  if (S.audioCtx && S.audioCtx.state === 'suspended') S.audioCtx.resume().catch(() => {});
+  if (S.phase === 'listening') S.ears.forEach(e => { if (e.want && !e.rec) e.start(hooks, micTrack()); });
+});
+try { if ('speechSynthesis' in window) { speechSynthesis.getVoices(); speechSynthesis.onvoiceschanged = () => speechSynthesis.getVoices(); } } catch {}
+if (!SR) setStatus('Reconnaissance vocale indisponible ici : utilisez Chrome, Edge ou Safari récent.', 'err');
+</script>
+</body>
+</html>

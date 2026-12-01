@@ -69,6 +69,8 @@
     white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-height: 1.45em;
   }
   #status.err { color: var(--danger); font-weight: 600; }
+  #dbg { font: 11px/1.35 ui-monospace, Menlo, Consolas, monospace; color: var(--muted); white-space: pre-wrap;
+         background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 8px; margin: 0; }
 </style>
 </head>
 <body>
@@ -78,6 +80,7 @@
 
 <main id="thread" aria-live="polite">
   <p id="hint">Posez le téléphone entre vous deux, appuyez sur « Débuter la conversation », puis parlez normalement en français ou en arabe égyptien.</p>
+  <pre id="dbg" hidden></pre>
   <div id="live" class="msg live" hidden><div class="src" dir="auto"></div></div>
 </main>
 
@@ -104,6 +107,8 @@ const CFG = {
   ttsStartTimeout: 3000,  // si la voix native ne démarre pas → repli audio
   preRoll: 2500,          // audio conservé avant le 1er mot (pour la re-vérification)
   clipMax: 26000,
+  noAudioTimeout: 6000,   // aucun signal du moteur de reconnaissance après ce délai → mode plus compatible
+  loudNoText: 3500,       // son capté (ms) sans aucun texte reconnu → on laisse le moteur gérer le micro lui-même
   doubt: 0.5,             // en dessous : on vérifie la langue
   reject: 0.26,           // en dessous (même après re-vérification) : on demande de répéter
   minConf: 0.42,          // confiance du moteur trop basse : on demande de répéter
@@ -112,6 +117,17 @@ const CFG = {
 const LABEL = { fr: 'FR', ar: 'AR' };
 const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
 const $ = id => document.getElementById(id);
+const UA = navigator.userAgent || '';
+const IS_ANDROID = /Android/i.test(UA);
+const IS_OTHER_BROWSER = /SamsungBrowser|Firefox|FxiOS|OPR\/|Opera|MiuiBrowser|HuaweiBrowser|UCBrowser|YaBrowser|DuckDuckGo/i.test(UA);
+const DEBUG = /debug/i.test(location.search + location.hash);
+function dbg(...a) {
+  console.log('[interprète]', ...a);
+  const el = DEBUG && $('dbg'); if (!el) return;
+  const line = (performance.now() / 1000).toFixed(1) + 's ' + a.join(' ');
+  el.textContent = (el.textContent ? el.textContent + '\n' : '') + line;
+  el.textContent = el.textContent.split('\n').slice(-50).join('\n');
+}
 const now = () => performance.now();
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const other = l => (l === 'fr' ? 'ar' : 'fr');
@@ -125,7 +141,8 @@ const S = {
   predicted: 'fr', misses: 0, arCodeIdx: 0,
   ears: [], utt: { first: 0, last: 0 },
   endTimer: 0, maxTimer: 0, resumeTimer: 0,
-  trackOK: false, stream: null, micGranted: false, audioCtx: null, cap: null,
+  trackOK: false, noTrack: false, audioOK: false, gotResult: false, warned: false, listenAt: 0, healthTimer: 0,
+  stream: null, micGranted: false, audioCtx: null, cap: null,
   translators: {}, detector: null, gtxDownUntil: 0, nativeBroken: {}, wakeLock: null
 };
 
@@ -243,7 +260,7 @@ class Ear {
   constructor(lang) {
     this.lang = lang; this.rec = null; this.want = false; this.hooks = null; this.track = null;
     this.parts = []; this.confs = []; this.live = ''; this.liveConfs = []; this.liveFinal = true;
-    this.sawSpeech = false; this.sessSaw = false; this.got = false; this.t0 = 0; this.fast = 0; this.lastError = null;
+    this.sawSpeech = false; this.sessSaw = false; this.got = false; this.everAlive = false; this.t0 = 0; this.fast = 0; this.lastError = null;
   }
   get text() { return clean([...this.parts, this.live].join(' ')); }
   get conf() { const c = [...this.confs, ...this.liveConfs]; return c.length ? c.reduce((a, b) => a + b, 0) / c.length : null; }
@@ -260,7 +277,9 @@ class Ear {
     rec.continuous = true; rec.interimResults = true; rec.maxAlternatives = 1;
     this.rec = rec; this.t0 = now(); this.got = false; this.sessSaw = false; this.lastError = null;
     this.track = track || null;
-    rec.onspeechstart = () => { this.sawSpeech = this.sessSaw = true; };
+    rec.onstart = () => dbg(this.lang, 'start', rec.lang, track ? '(piste)' : '(micro)');
+    rec.onaudiostart = () => { this.everAlive = true; dbg(this.lang, 'audiostart'); };
+    rec.onspeechstart = () => { this.everAlive = this.sawSpeech = this.sessSaw = true; dbg(this.lang, 'speechstart'); };
     rec.onresult = e => {
       if (this.rec !== rec) return;
       const finals = [], confs = []; let interim = '';
@@ -274,16 +293,16 @@ class Ear {
         } else interim += ' ' + t;
       }
       this.live = clean(finals.join(' ') + ' ' + interim); this.liveConfs = confs; this.liveFinal = !interim.trim();
-      if (this.live) { this.got = true; this.fast = 0; hooks.onResult(this); }
+      if (this.live) { this.got = this.everAlive = true; this.fast = 0; hooks.onResult(this); }
     };
-    rec.onerror = e => { if (this.rec === rec) { this.lastError = e.error || 'unknown'; hooks.onError(this, this.lastError); } };
-    rec.onend = () => { if (this.rec !== rec) return; this.rec = null; this.commit(); this.releaseTrack(); hooks.onEnd(this); };
+    rec.onerror = e => { if (this.rec === rec) { this.lastError = e.error || 'unknown'; dbg(this.lang, 'erreur', this.lastError); hooks.onError(this, this.lastError); } };
+    rec.onend = () => { if (this.rec !== rec) return; dbg(this.lang, 'end'); this.rec = null; this.commit(); this.releaseTrack(); hooks.onEnd(this); };
     try { track ? rec.start(track) : rec.start(); }
-    catch { this.rec = null; this.releaseTrack(); this.lastError = 'start-failed'; hooks.onError(this, 'start-failed'); }
+    catch (err) { dbg(this.lang, 'start() a échoué', err && err.name); this.rec = null; this.releaseTrack(); this.lastError = 'start-failed'; hooks.onError(this, 'start-failed'); }
   }
   stop() {   // coupe immédiatement, sans rappel
     this.want = false; const r = this.rec; this.rec = null;
-    if (r) { r.onresult = r.onerror = r.onend = r.onspeechstart = null; try { r.abort(); } catch {} }
+    if (r) { r.onresult = r.onerror = r.onend = r.onspeechstart = r.onaudiostart = r.onstart = null; try { r.abort(); } catch {} }
     this.commit(); this.releaseTrack();
   }
 }
@@ -302,7 +321,7 @@ function stopEars() { S.ears.forEach(e => e.stop()); }
 const hooks = {
   onResult(ear) {
     if (S.phase !== 'listening' || !S.ears.includes(ear)) return;
-    const t = now(); S.misses = 0;
+    const t = now(); S.misses = 0; S.gotResult = S.audioOK = true;
     if (!S.utt.first) { S.utt.first = t; S.maxTimer = setTimeout(finalize, CFG.maxUtterance); }
     S.utt.last = t;
     if (S.mode === 'parallel' && S.ears.length > 1 && S.ears.every(e => e.text)) S.parallelProven = true;
@@ -352,9 +371,39 @@ function scheduleRestart(ear) {
 }
 function switchToSingle(reason) {
   if (S.mode === 'single') return;
-  console.info('[interprète] écoute parallèle impossible (' + reason + ') → une langue à la fois');
+  dbg('écoute parallèle impossible (' + reason + ') → une langue à la fois');
   S.mode = 'single'; S.parallelFailed = true; stopEars();
   setTimeout(() => { if (S.active && S.phase === 'listening') listen(); }, 350);
+}
+
+/* Surveillance : si le moteur ne reçoit jamais de son, on passe à un mode plus compatible au lieu de rester muet. */
+function health() {
+  if (!S.active || S.phase !== 'listening') return;
+  if (!S.audioOK) {
+    const alive = S.ears.filter(e => e.everAlive).length;
+    if (S.ears.length && alive === S.ears.length) { S.audioOK = true; dbg('audio OK (' + S.mode + ')'); }
+    else if (now() - S.listenAt > CFG.noAudioTimeout) {
+      dbg('aucun signal audio du moteur', 'mode=' + S.mode, 'piste=' + S.trackOK);
+      if (S.mode === 'parallel') return switchToSingle('no-audio');
+      if (S.trackOK) { dropTrackMode('no-audio'); return listen(); }
+      if (!S.warned) {
+        S.warned = true;
+        setStatus('La reconnaissance vocale ne répond pas : ouvrez cette page dans Google Chrome.', 'err');
+      }
+      return;
+    }
+  }
+  if (S.trackOK && S.cap && !S.gotResult && S.cap.loud > CFG.loudNoText) {
+    dropTrackMode('son capté mais aucun texte'); listen();
+  }
+}
+function dropTrackMode(reason) {
+  dbg('abandon de la piste micro partagée :', reason);
+  S.trackOK = false; S.noTrack = true; S.audioOK = false; stopEars(); releaseMic();
+}
+function releaseMic() {
+  if (S.cap) { S.cap.on = false; try { S.cap.src.disconnect(); S.cap.node.disconnect(); S.cap.mute.disconnect(); } catch {} S.cap = null; }
+  if (S.stream) { S.stream.getTracks().forEach(t => t.stop()); S.stream = null; }
 }
 
 /* ===================== Capture audio (re-vérification de la langue sans faire répéter) ===================== */
@@ -363,10 +412,13 @@ function setupCapture() {
     const ctx = S.audioCtx; if (!ctx || !S.stream || !ctx.createScriptProcessor) return;
     const src = ctx.createMediaStreamSource(S.stream), node = ctx.createScriptProcessor(4096, 1, 1), mute = ctx.createGain();
     mute.gain.value = 0;
-    const cap = { on: false, chunks: [], src, node, mute };
+    const cap = { on: false, chunks: [], src, node, mute, loud: 0 };
     node.onaudioprocess = e => {
       if (!cap.on) return;
-      const t = now(); cap.chunks.push({ t, d: new Float32Array(e.inputBuffer.getChannelData(0)) });
+      const d = new Float32Array(e.inputBuffer.getChannelData(0)), t = now();
+      let sum = 0; for (let i = 0; i < d.length; i += 4) sum += d[i] * d[i];
+      if (Math.sqrt(sum / (d.length / 4)) > 0.02) cap.loud += 1000 * d.length / ctx.sampleRate;
+      cap.chunks.push({ t, d });
       while (cap.chunks.length && cap.chunks[0].t < t - CFG.clipMax) cap.chunks.shift();
     };
     src.connect(node); node.connect(mute); mute.connect(ctx.destination);
@@ -411,12 +463,15 @@ function recognizeClip(clip, lang) {
 function listen() {
   if (!S.active || S.blocked) return;
   clearTimers(); stopEars();
-  S.phase = 'listening'; S.utt = { first: 0, last: 0 };
+  S.phase = 'listening'; S.utt = { first: 0, last: 0 }; S.listenAt = now();
   setMic(true);
   const langs = S.mode === 'parallel' ? ['fr', 'ar'] : [S.predicted];
   S.ears = langs.map(l => new Ear(l));
   S.ears.forEach(e => e.start(hooks, micTrack()));
-  if (S.phase === 'listening') { setStatus('Écoute...'); highlight(null); renderLive(null); }
+  if (S.phase === 'listening') {
+    setStatus(S.mode === 'single' ? `Écoute (${LABEL[S.predicted]})...` : 'Écoute...');
+    highlight(null); renderLive(null);
+  }
 }
 function scheduleEnd(g) {
   clearTimeout(S.endTimer);
@@ -666,7 +721,10 @@ function startConversation() {
 async function boot(gen) {
   if (!SR) return fatal('Reconnaissance vocale indisponible ici : utilisez Chrome, Edge ou Safari récent.');
   if (!window.isSecureContext) setStatus('Page non sécurisée : ouvrez-la en https:// (ou localhost) pour le micro.', 'err');
-  S.trackOK = supportsTrackInput();
+  S.trackOK = !IS_ANDROID && !S.noTrack && supportsTrackInput();
+  S.audioOK = false; S.gotResult = false; S.warned = false;
+  dbg('démarrage', IS_ANDROID ? 'Android' : 'autre', 'piste=' + S.trackOK, UA);
+  if (IS_OTHER_BROWSER) addNote('Pour que la voix soit reconnue, ouvrez cette page dans Google Chrome.');
   if (S.trackOK && !S.stream && navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
@@ -681,7 +739,9 @@ async function boot(gen) {
     }
   }
   if (gen !== S.gen || !S.active) return;
-  S.mode = S.parallelFailed ? 'single' : 'parallel';
+  // Android n'accepte qu'une reconnaissance à la fois : on écoute une langue, la détection se fait ensuite.
+  S.mode = S.parallelFailed || IS_ANDROID ? 'single' : 'parallel';
+  clearInterval(S.healthTimer); S.healthTimer = setInterval(health, 1000);
   listen();
 }
 function stopConversation() {
@@ -689,8 +749,7 @@ function stopConversation() {
   clearTimers(); stopEars(); S.ears = [];
   try { speechSynthesis.cancel(); } catch {}
   try { const a = $('player'); a.pause(); a.removeAttribute('src'); a.load(); } catch {}
-  if (S.cap) { S.cap.on = false; try { S.cap.src.disconnect(); S.cap.node.disconnect(); S.cap.mute.disconnect(); } catch {} S.cap = null; }
-  if (S.stream) { S.stream.getTracks().forEach(t => t.stop()); S.stream = null; }
+  clearInterval(S.healthTimer); releaseMic();
   keepAwake(false); renderLive(null); highlight(null); setButton(); setStatus('Conversation arrêtée.');
 }
 
@@ -740,6 +799,7 @@ document.addEventListener('visibilitychange', () => {
   if (S.phase === 'listening') S.ears.forEach(e => { if (e.want && !e.rec) e.start(hooks, micTrack()); });
 });
 try { if ('speechSynthesis' in window) { speechSynthesis.getVoices(); speechSynthesis.onvoiceschanged = () => speechSynthesis.getVoices(); } } catch {}
+if (DEBUG) { $('dbg').hidden = false; dbg('mode diagnostic', 'SR=' + !!SR, 'https=' + window.isSecureContext); }
 if (!SR) setStatus('Reconnaissance vocale indisponible ici : utilisez Chrome, Edge ou Safari récent.', 'err');
 </script>
 </body>
